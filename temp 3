@@ -1,128 +1,188 @@
-understand each type by not just solving the queation but also make notes for that 
-how to know that pattern and solve the queation based on the previos year so that u will get confidence 
+create or replace PROCEDURE PROCESS_JOURNAL_BATCH (
+    p_batch_id      IN VARCHAR2,
+    p_executor_id   IN VARCHAR2,
+    p_remarks       IN VARCHAR2,
+    p_status        IN VARCHAR2,
+    o_cursor        OUT SYS_REFCURSOR
+) AS
+    v_missing_rates NUMBER;
+    v_txn_count     NUMBER; 
+    v_users_date    DATE; -- Store business date from FINCORE_DATE
+BEGIN
 
-everthing looks same i know it is not but it loooks same so
-we should be anaylise that thing so that it not looks same and doing things properly
+    -- ==============================================================================
+    -- 0. FETCH OPERATIONAL SYSTEM BUSINESS DATE
+    -- ==============================================================================
+    SELECT USERS_DATE INTO v_users_date 
+    FROM FINCORE_DATE 
+    WHERE ROWNUM = 1;
 
-
-u can also make AI to anaylise the pattern of treading the queation if there is a pattern accordingly tell mi what can be next queation for that particular pattern 
-plz give that queation 
-
-foundtion -> rock solid 
-easy ->
-meduium 
-interview
-hard -> not much but 1 2
-
-then next subpattern
-
-combine the liner DP take and skip pattern here and delete from that file 
-
-let me understand the one by one what is going on there 
-make a saparate pattern file for this kind of vairrents
-
-Every Take / Skip (Knapsack) problem you have solved or analyzed so far runs on the exact same Watchman engine—only the Doors, Combine, and Finish Line change.
-1. The 7 Variants We've Covered So Far
-| Variant | Doors (Choices at i) | Combine | Finish Line (i == n) | Example |
-|---|---|---|---|---|
-| 1. Feasibility (Subset Sum) | Take (i+1, rem - x)
-Skip (i+1, rem) | || | rem == 0 → true
-else → false | #416 Partition Equal Subset Sum |
-| 2. Classic 0/1 (Max Value, <= W) | val + Take(i+1, rem - w)
-Skip (i+1, rem) | Math.max | 0 (guard w <= rem before taking) | Classic 0/1 Knapsack |
-| 3. Exact-Target Optimization | 1 + Take(i+1, rem - x)
-Skip (i+1, rem) | Math.max (or min) | rem == 0 → 0
-else → NEG_INF (poison dead ends) | #2915 Longest Subsequence Sum |
-| 4. Count Subsets (Exact Sum) | Take (i+1, rem - x)
-Skip (i+1, rem) | + | rem == 0 → 1, else 0 (wait for i == n if 0s exist) | #494 Target Sum (via (total + D)/2) |
-| 5. Min 2-Group Difference | x + Take(i+1, cap - x)
-Skip (i+1, cap) (with cap = total / 2) | Math.max (final: total - 2 * best) | 0 (guard x <= cap) | #1049 Last Stone Weight II |
-| 6. Mandatory + / - (No Skip) | Add (i+1, sum + x)
-Sub (i+1, sum - x) | + | sum == target → 1, else 0 (needs offset in memo) | #494 Target Sum (direct) |
-| 7. 3-Door Balance (+ / - / Skip) | x + Left(i+1, diff + x)
-Right (i+1, diff - x)
-Skip (i+1, diff) | Math.max | diff == 0 → 0, else NEG_INF (needs offset in memo) | #956 Tallest Billboard |
-2. The 4 Take / Skip Variants Still Ahead
-Once the 7 above feel automatic, only four more twists complete the entire Take / Skip family:
- * Unbounded Knapsack (K3 — Infinite Reuse): Same two doors, except the Take door stays at i instead of advancing to i + 1 (helper(i, rem - x)). Used in #322 Coin Change and #518 Coin Change II.
- * Adjacent-Jump Take / Skip (Cooldown / Robber): Taking item i bans i + 1, so Take jumps to i + 2 while Skip moves to i + 1. Used in #198 House Robber and #740 Delete and Earn.
- * Multi-Constraint Knapsack (2+ Budgets): Standard 0/1 Take / Skip, just tracking two capacities in your state at once—like (i, zerosLeft, onesLeft) in #474 Ones and Zeroes.
- * Pick-Exactly-K / Bounded Knapsack: Standard Take / Skip with one extra state variable tracking how many items you are still allowed to pick ((i, kLeft, rem)), or a small loop when each item has a finite stock limit.
-Notice how all 11 variants reduce to just three knobs on your A3 sheet: index movement (i + 1, i, or i + 2), number of doors (2 or 3), and whether the target is <= or exact == (which decides if you need NEG_INF and must wait until i == n).
-Do you want to lock down the 0/1 group with one fresh Layer-A-only disguise drill, or step into Unbounded Knapsack (K3) next?
+    -- ==============================================================================
+    -- 0.1. PRE-CHECK: EXCHANGE RATE INTEGRITY
+    -- ==============================================================================
+    SELECT COUNT(*) INTO v_missing_rates
+    FROM (
+        SELECT DISTINCT REQ_CURRENCY FROM voucher_posting_data
+        WHERE BATCH_ID = p_batch_id AND REQ_STATUS = 'P'
+    ) req
+    LEFT JOIN CURRENCY_MASTER cm
+        ON req.REQ_CURRENCY = cm.CURRENCY_CODE AND cm.FLAG = 1
+    WHERE req.REQ_CURRENCY <> 'INR'
+      AND (cm.CURRENCY_RATE IS NULL OR cm.CURRENCY_RATE <= 0);
 
 
+    IF v_missing_rates > 0 THEN
+        RAISE_APPLICATION_ERROR(-20001, 'EXCHANGE_RATE_MISSING');
+    END IF;
 
 
-this is also a type of queation static int minItems(int[] a, int i, int rem) {
-        if(rem == 0) {
-            return 0;
-        }
-
-        if(i == a.length) {
-            return INF;
-        }
-
-        int skip = minItems(a, i + 1, rem); // Skipped -> +0 items
-        int take = INF;
-
-        if (a[i] <= rem) {
-            take = 1 + minItems(a, i + 1, rem - a[i]);  // Took item -> +1 item!
-        }
-
-        return Math.min(skip, take);              // Keep the smaller item count
+    -- ==============================================================================
+    -- 0.5. PRE-CALCULATE TRANSACTION COUNT
+    -- ==============================================================================
+    SELECT COUNT(*) INTO v_txn_count
+    FROM voucher_posting_data
+    WHERE BATCH_ID = p_batch_id AND REQ_STATUS = 'P';
 
 
+    -- ==============================================================================
+    -- 1. Insert GL_TRANSACTIONS (Fixed with Subquery for Sequence sorting)
+    -- ==============================================================================
+    INSERT /*+ PARALLEL(GL_TRANSACTIONS, 8) */ INTO GL_TRANSACTIONS (
+        TRANSACTION_ID, BATCH_ID, JOURNAL_ID, TRANSACTION_DATE, POST_DATE,
+        BRANCH_CODE, CURRENCY, CGL, NARRATION, DEBIT_AMOUNT, CREDIT_AMOUNT, SOURCE_FLAG, TRANSACTION_COUNT
+    )
+    SELECT 
+        GL_TRANSACTIONS_SEQ.nextval, 
+        ordered_data.BATCH_ID, 
+        ordered_data.JOURNAL_ID, 
+        ordered_data.TRANSACTION_DATE, 
+        ordered_data.POST_DATE,
+        ordered_data.REQ_BRANCH_CODE, 
+        ordered_data.REQ_CURRENCY, 
+        ordered_data.REQ_CGL, 
+        ordered_data.REQ_NARRATION,
+        ordered_data.DEBIT_AMOUNT, 
+        ordered_data.CREDIT_AMOUNT, 
+        ordered_data.SOURCE_FLAG, 
+        ordered_data.TRANSACTION_COUNT
+    FROM (
+        SELECT /*+ PARALLEL(voucher_posting_data, 8) */
+            BATCH_ID, 
+            JOURNAL_ID,
+            v_users_date AS TRANSACTION_DATE,                                        
+            CAST(SYSTIMESTAMP AT TIME ZONE 'Asia/Kolkata' AS TIMESTAMP) AS POST_DATE,       
+            REQ_BRANCH_CODE, REQ_CURRENCY, REQ_CGL, REQ_NARRATION,
+            CASE WHEN REQ_AMOUNT < 0 THEN ABS(REQ_AMOUNT) ELSE 0 END AS DEBIT_AMOUNT,
+            CASE WHEN REQ_AMOUNT > 0 THEN REQ_AMOUNT ELSE 0 END AS CREDIT_AMOUNT,
+            'J' AS SOURCE_FLAG,
+            '1' AS TRANSACTION_COUNT
+        FROM voucher_posting_data
+        WHERE BATCH_ID = p_batch_id AND REQ_STATUS = 'P'
+        -- Sorting happens HERE inside the safe subquery
+        ORDER BY REQ_CURRENCY, REQ_BRANCH_CODE, REQ_CGL
+    ) ordered_data; 
+        
+    -- ==============================================================================
+    -- 2. Insert VOUCHER_TRANSACTIONS (Fixed with Subquery for Sequence sorting)
+    -- ==============================================================================
+    INSERT /*+ PARALLEL(VOUCHER_TRANSACTIONS, 8) */ INTO VOUCHER_TRANSACTIONS (
+        TRANSACTION_ID, BATCH_ID, JOURNAL_ID, TRANSACTION_DATE, POST_DATE,
+        BRANCH_CODE, CURRENCY, CGL, NARRATION, DEBIT_AMOUNT, CREDIT_AMOUNT, SOURCE_FLAG, TRANSACTION_COUNT
+    )
+    SELECT 
+        VOUCHER_TRANSACTIONS_SEQ.nextval, 
+        ordered_data.BATCH_ID, 
+        ordered_data.JOURNAL_ID, 
+        ordered_data.TRANSACTION_DATE, 
+        ordered_data.POST_DATE,
+        ordered_data.REQ_BRANCH_CODE, 
+        ordered_data.REQ_CURRENCY, 
+        ordered_data.REQ_CGL, 
+        ordered_data.REQ_NARRATION,
+        ordered_data.DEBIT_AMOUNT, 
+        ordered_data.CREDIT_AMOUNT, 
+        ordered_data.SOURCE_FLAG, 
+        ordered_data.TRANSACTION_COUNT
+    FROM (
+        SELECT /*+ PARALLEL(voucher_posting_data, 8) */
+            BATCH_ID, 
+            JOURNAL_ID,
+            v_users_date AS TRANSACTION_DATE,                                        
+            CAST(SYSTIMESTAMP AT TIME ZONE 'Asia/Kolkata' AS TIMESTAMP) AS POST_DATE,    
+            REQ_BRANCH_CODE, REQ_CURRENCY, REQ_CGL, REQ_NARRATION,
+           CASE WHEN REQ_AMOUNT < 0 THEN ABS(REQ_AMOUNT) ELSE 0 END AS DEBIT_AMOUNT,
+            CASE WHEN REQ_AMOUNT > 0 THEN REQ_AMOUNT ELSE 0 END AS CREDIT_AMOUNT,
+            'J' AS SOURCE_FLAG,
+            '1' AS TRANSACTION_COUNT
+        FROM voucher_posting_data
+        WHERE BATCH_ID = p_batch_id AND REQ_STATUS = 'P'
+        -- Sorting happens HERE inside the safe subquery
+        ORDER BY REQ_CURRENCY, REQ_BRANCH_CODE, REQ_CGL
+    ) ordered_data;
+    
 
-there is one more example which i want to give u 
-i am mixiing the everthing 
-[ ]	K2-P1	Each item has wt[i] and val[i]. Find the minimum weight needed to achieve a total value of at least V (or -1 if impossible)	wt=[2, 3, 5], val=[3, 4, 6], V=7 → 5 (wt 2+3)
-this is code that i was asked 
-i write this 
-package DSA;
-
-public class Rec {
-
-   public static int helper(int[] wt,  int index, int cap) {
-
-       if(index == wt.length) {
-
-           if(cap == 0) {
-               return 0;
-           }
-           return Integer.MAX_VALUE;
-       }
-
-
-       int take = 0;
-
-       if(wt[index] <= cap) {
-           take = wt[index] + helper(wt , index+ 1 , cap - wt[index]);
-       }
-
-       int skip = helper(wt , index + 1 , cap );
-
-       return Math.min(take   , skip);
-
-
-   }
-
-    static void main(String[] args) {
-
-        int[] arr = {2, 3, 5};
-
-        System.out.println(helper(arr ,   0 , 7));
-
-    }
-}
+    -- ==============================================================================
+    -- 3. Merge GL Balances (Logic stays exactly the same)
+    -- ==============================================================================
+    MERGE INTO GL_BALANCE target
+    USING (
+        SELECT j.REQ_BRANCH_CODE, j.REQ_CURRENCY, j.REQ_CGL,
+               v_users_date as BAL_DATE, 
+               SUM(j.REQ_AMOUNT) as TXN_AMOUNT,
+               CASE WHEN j.REQ_CURRENCY = 'INR' THEN 1 ELSE MAX(c.CURRENCY_RATE) END as EXCH_RATE
+        FROM voucher_posting_data j
+        LEFT JOIN CURRENCY_MASTER c ON j.REQ_CURRENCY = c.CURRENCY_CODE AND c.FLAG = 1
+        WHERE j.BATCH_ID = p_batch_id AND j.REQ_STATUS = 'P'
+        GROUP BY j.REQ_BRANCH_CODE, j.REQ_CURRENCY, j.REQ_CGL
+    ) source
+    ON (target.BRANCH_CODE = source.REQ_BRANCH_CODE
+        AND target.CURRENCY = source.REQ_CURRENCY
+        AND target.CGL = source.REQ_CGL
+        AND target.BALANCE_DATE = source.BAL_DATE)
+    WHEN MATCHED THEN
+        UPDATE SET
+            target.BALANCE = target.BALANCE + source.TXN_AMOUNT,
+            target.INR_BALANCE = NVL(target.INR_BALANCE, 0) + (source.TXN_AMOUNT * source.EXCH_RATE)
+    WHEN NOT MATCHED THEN
+        INSERT (ID, BALANCE_DATE, BRANCH_CODE, CURRENCY, CGL, BALANCE, INR_BALANCE)
+        VALUES (GL_BALANCE_SEQ.nextval, source.BAL_DATE, source.REQ_BRANCH_CODE,
+                source.REQ_CURRENCY, source.REQ_CGL, source.TXN_AMOUNT,
+                (source.TXN_AMOUNT * source.EXCH_RATE));
 
 
 
-    }
-sub set sum code still in code only i have added the wt[index] if i am adding that why to substract 
+    -- ==============================================================================
+    -- 4. Capture Sync Data for HDFS (Data Lake)
+    -- ==============================================================================
+    OPEN o_cursor FOR
+    SELECT
+        j.REQ_BRANCH_CODE AS BRANCH, j.REQ_CURRENCY AS CURRENCY, j.REQ_CGL AS CGL,
+        v_users_date AS BAL_DATE,
+        g.BALANCE AS NEW_BALANCE, g.INR_BALANCE AS NEW_INR_BALANCE
+    FROM (
+        SELECT DISTINCT REQ_BRANCH_CODE, REQ_CURRENCY, REQ_CGL
+        FROM voucher_posting_data WHERE BATCH_ID = p_batch_id AND REQ_STATUS = 'P'
+    ) j
+    JOIN GL_BALANCE g
+        ON g.BRANCH_CODE = j.REQ_BRANCH_CODE
+        AND g.CURRENCY = j.REQ_CURRENCY
+        AND g.CGL = j.REQ_CGL
+        AND g.BALANCE_DATE = v_users_date;
 
 
-then after words i got to know that i dont know about how to deil with 2 arrays 
-in some code 
-we are adding the val[index] and substract the weight array some time we are doing opposite what is going on i dont understand 
 
+    -- ==============================================================================
+    -- 5. Finalize Batch Status
+    -- ==============================================================================
+    UPDATE voucher_posting_data
+    SET REQ_STATUS = p_status,
+       EXECUTION_DATE =  CAST(SYSTIMESTAMP AT TIME ZONE 'Asia/Kolkata' AS TIMESTAMP) 
+    WHERE BATCH_ID = p_batch_id AND REQ_STATUS = 'P';
+
+
+
+EXCEPTION
+    WHEN OTHERS THEN
+        ROLLBACK;
+        RAISE;
+END;
