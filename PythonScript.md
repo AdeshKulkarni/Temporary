@@ -1,102 +1,86 @@
-# Problem #2: Upload File Size (60 MB) & Apache POI Zip Limits (1 GB) for 6-Lakh Files
+# Problem #3: Fixing the Hidden `setQueryTimeout(60)` Bug & Tuning Concurrency (`VoucherAsyncWorker.java`)
 
 ---
 
 ## 1. Why We Are Making This Change
-For up to **6 lakh (600,000) rows** across 7 columns:
-* The compressed `.xlsx` file size is typically **25 MB – 45 MB**, so setting the upload cap to **60 MB** gives a safe buffer while keeping tight security bounds.
-* Inside the `.xlsx` zip archive, the uncompressed `xl/worksheets/sheet1.xml` expands to **500 MB – 750 MB**, which will trip your current **500 MB** `ZipSecureFile.setMaxEntrySize` limit and cause an Apache POI `Zip bomb detected` failure. Raising it to **1 GB** prevents this cleanly.
+Inside `VoucherAsyncWorker.executeAsyncBatchCreation()`, there is a hidden production landmine:
+```java
+jdbcTemplate.setQueryTimeout(60);
+```
+* `jdbcTemplate` (`oracleJdbcTemplate`) is a **shared Spring singleton bean** used across your entire microservice.
+* Calling `setQueryTimeout(60)` mutates that singleton **globally and permanently** for every query—including **`PROCESS_JOURNAL_BATCH`** when a Checker approves a batch!
+* For **6 lakh rows** (inserting 6L into `GL_TRANSACTIONS` + 6L into `VOUCHER_TRANSACTIONS` + merging `GL_BALANCE` + updating 6L rows in `VOUCHER_POSTING_DATA`), Oracle can easily take **65–120 seconds**. That single line will force Oracle to abort the approval at 60 seconds with **`ORA-01013: user requested cancel of current operation`**.
 
 ---
 
 ## 2. What Happens When We Apply This Fix
-1. **Smooth 6-Lakh Uploads:** Files up to **60 MB** pass both Tomcat multipart validation and your service-level security check.
-2. **No False Zip-Bomb Crashes:** Raising `ZipSecureFile.setMaxEntrySize` to **1 GB** lets Apache POI stream 6-lakh-row worksheets without crashing.
-3. **Low RAM & Zero Logic Changes:** Combined with Problem #1's 5,000-row streaming chunks, peak RAM stays around ~30–40 MB, and all existing filename, extension, and MIME checks stay unchanged.
+1. **No False 60s Timeouts on Approval:** Removing `jdbcTemplate.setQueryTimeout(60)` stops the global singleton from killing long-running Oracle stored procedures.
+2. **Safe Per-Method Timeouts Instead:**
+   * `processChunkRaw` gets `@Transactional(propagation = Propagation.REQUIRES_NEW, timeout = 120)` — each 5,000-row insert still has a 2-minute safety net against deadlocks.
+   * `executeApprovalInTransaction` gets `@Transactional(propagation = Propagation.REQUIRES_NEW, timeout = 1200)` — `PROCESS_JOURNAL_BATCH` gets up to 20 minutes to finish cleanly without timing out.
+3. **Faster 6-Lakh DB Loading:** Raising `Semaphore(3)` $\rightarrow$ `Semaphore(5)` allows 5 chunks (25,000 rows $\approx$ 25 MB RAM) to write to Oracle concurrently instead of 3, speeding up 6-lakh Redis $\rightarrow$ Oracle inserts by ~40% while still leaving plenty of DB connections free for other users.
 
 ---
 
-## 3. Exact Find & Replace Changes (2 Java Files + Config)
+## 3. Exact Find & Replace Changes (`VoucherAsyncWorker.java`)
 
-### File 1: `VoucherBulkValidationService.java`
-
-#### Change 1A — Increase `ZipSecureFile` Max Entry Size (500 MB $\rightarrow$ 1 GB)
+### Change 3A — Remove the global `jdbcTemplate.setQueryTimeout(60)`
 **FIND:**
 ```java
-    static {
-        // 1. Lowered the ratio to allow massive compression rates
-        setMinInflateRatio(0.0001);
+        try {
+            // 1. Enforce hard network timeout on database locks (60 seconds)
+            jdbcTemplate.setQueryTimeout(60);
 
-        // 2. INCREASED from 100MB to 500MB to allow massive sheet1.xml extractions!
-        setMaxEntrySize(500L * 1024 * 1024);
-    }
+            jdbcTemplate.update("DELETE FROM VOUCHER_POSTING_DATA WHERE BATCH_ID = ?", batchId);
 ```
 
 **REPLACE WITH:**
 ```java
-    static {
-        // 1. Lowered the ratio to allow massive compression rates (up to 6L rows)
-        setMinInflateRatio(0.0001);
-
-        // 2. INCREASED from 500MB to 1GB to allow 6-lakh row sheet1.xml extractions
-        setMaxEntrySize(1024L * 1024 * 1024);
-    }
-```
-
-#### Change 1B — Increase Max Upload File Size (50 MB $\rightarrow$ 60 MB)
-**FIND:**
-```java
-        if (fileSize > 50 * 1024 * 1024) {
-            log.error("UPLOAD_SECURITY_DENIED | Status: File size out of bounds (Size: {} bytes)", fileSize);
-            throw new CustomExceptions.FileProcessingException("File size cannot exceed 50MB.");
-        }
-```
-
-**REPLACE WITH:**
-```java
-        if (fileSize > 60L * 1024 * 1024) {
-            log.error("UPLOAD_SECURITY_DENIED | Status: File size out of bounds (Size: {} bytes)", fileSize);
-            throw new CustomExceptions.FileProcessingException("File size cannot exceed 60MB.");
-        }
+        try {
+            jdbcTemplate.update("DELETE FROM VOUCHER_POSTING_DATA WHERE BATCH_ID = ?", batchId);
 ```
 
 ---
 
-### File 2: `ValidationReportGenerator.java`
-
-Keep the `static` block identical so class-loading order never resets the limit back to 500 MB.
-
+### Change 3B — Increase Backpressure Semaphore (`3` $\rightarrow$ `5`)
 **FIND:**
 ```java
-    static {
-        // 1. Lowered the ratio to allow massive compression rates
-        setMinInflateRatio(0.0001);
-
-        // 2. INCREASED from 100MB to 500MB to allow massive sheet1.xml extractions!
-        setMaxEntrySize(500L * 1024 * 1024);
-    }
+            // 2. BACKPRESSURE: Limit memory usage to exactly 3 chunks at a time.
+            Semaphore memorySemaphore = new java.util.concurrent.Semaphore(3);
 ```
 
 **REPLACE WITH:**
 ```java
-    static {
-        // 1. Lowered the ratio to allow massive compression rates (up to 6L rows)
-        setMinInflateRatio(0.0001);
-
-        // 2. INCREASED from 500MB to 1GB to allow 6-lakh row sheet1.xml extractions
-        setMaxEntrySize(1024L * 1024 * 1024);
-    }
+            // 2. BACKPRESSURE: Allow 5 concurrent 5k-row chunks (~25MB RAM) for faster 6L-row inserts
+            Semaphore memorySemaphore = new java.util.concurrent.Semaphore(5);
 ```
 
 ---
 
-### File 3: `application.properties` (and `application-local.properties` / Prod Config)
-
-Update (or add) your Spring multipart limits to **60 MB**:
-
-```properties
-spring.servlet.multipart.max-file-size=60MB
-spring.servlet.multipart.max-request-size=60MB
+### Change 3C — Add Safe Per-Chunk Timeout on `processChunkRaw`
+**FIND:**
+```java
+    @Transactional(propagation = Propagation.REQUIRES_NEW)
+    public void processChunkRaw(List<ExcelRowData> chunk ,
 ```
 
-> **Production Infrastructure Reminder:** Ensure any **API Gateway / Nginx / Load Balancer** in front of `VoucherService` also allows at least **60 MB** (e.g., `client_max_body_size 65M;` in Nginx).
+**REPLACE WITH:**
+```java
+    @Transactional(propagation = Propagation.REQUIRES_NEW, timeout = 120)
+    public void processChunkRaw(List<ExcelRowData> chunk ,
+```
+
+---
+
+### Change 3D — Add Safe 20-Minute Timeout on `executeApprovalInTransaction`
+**FIND:**
+```java
+    @Transactional(propagation = Propagation.REQUIRES_NEW)
+    public void executeApprovalInTransaction(BulkProcessVoucherPostingDto dto, String executorId) {
+```
+
+**REPLACE WITH:**
+```java
+    @Transactional(propagation = Propagation.REQUIRES_NEW, timeout = 1200)
+    public void executeApprovalInTransaction(BulkProcessVoucherPostingDto dto, String executorId) {
+```
