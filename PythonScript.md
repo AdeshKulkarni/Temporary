@@ -2,33 +2,7 @@
 
 ---
 
-## 1. Why We Are Making This Change
-Right now, `VoucherQueryService.generateBatchExcel()` has **two major bottlenecks** when a Checker clicks **"Download Batch"** on a 6-lakh-row batch:
-
-1. **60,000 Database Round-Trips (Default Fetch Size = 10):**
-   Oracle JDBC's default `fetchSize` is **10 rows**. Fetching 6,00,000 rows forces **60,000 separate network round-trips** to Oracle, causing the download to hang for minutes and often hit HTTP gateway timeouts.
-2. **Huge `byte[]` in JVM RAM:**
-   Writing all 6 lakh rows into a `ByteArrayOutputStream` builds a **35–50 MB contiguous `byte[]`** in JVM heap memory before sending the first byte to the browser. If 2–3 Checkers download simultaneously, it spikes RAM and triggers heavy GC pauses.
-
----
-
-## 2. What Happens When We Apply This Fix
-1. **500x Fewer Network Round-Trips (`fetchSize = 5000`):**
-   Setting `ps.setFetchSize(5000)` reduces 60,000 Oracle round-trips down to just **120 round-trips**, making 6-lakh exports dramatically faster.
-2. **Flat ~15 MB RAM (`StreamingResponseBody`):**
-   Instead of buffering a 50 MB `byte[]` in heap memory, `SXSSFWorkbook` writes directly to the HTTP response `OutputStream` and immediately disposes its temp files in a `finally` block.
-3. **100% Fortify-Clean & Same Behavior:**
-   * Checks if rows exist *before* starting the HTTP stream (so empty batches still return the exact same error).
-   * Uses a static SQL literal in `con.prepareStatement(...)` and `sanitizeIdLocal(...)` so Fortify raises zero SQL Injection or Access Control warnings.
-   * Keeps your corrected `"Debit"` (negative) / `"Credit"` (positive) mapping intact.
-
----
-
-## 3. Exact Find & Replace Changes (2 Files)
-
-### File 1: `VoucherQueryService.java`
-
-Replace `generateBatchExcel` with `hasBatchData` + `streamBatchExcel` (we also keep `generateBatchExcel` delegating to `streamBatchExcel` just in case anything else in your codebase calls it).
+## 1. File 1: `VoucherQueryService.java` (Exact Match to Your Current File)
 
 **FIND:**
 ```java
@@ -38,10 +12,10 @@ Replace `generateBatchExcel` with `hasBatchData` + `streamBatchExcel` (we also k
         int initialBufferSize = 5 * 1024 * 1024; // 5 MB
 
         try (SXSSFWorkbook workbook = new SXSSFWorkbook(100);
-             java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream(initialBufferSize)) {
+              ByteArrayOutputStream out = new ByteArrayOutputStream(initialBufferSize)) {
 
-            org.apache.poi.ss.usermodel.Sheet sheet = workbook.createSheet("Batch_" + safeBatchId);
-            org.apache.poi.ss.usermodel.Row headerRow = sheet.createRow(0);
+            Sheet sheet = workbook.createSheet("Batch_" + safeBatchId);
+            Row headerRow = sheet.createRow(0);
             String[] columns = {"Branch", "Currency", "CGL", "Amount", "Dr/Cr", "Remarks", "Product Code"};
 
             for (int i = 0; i < columns.length; i++) {
@@ -60,7 +34,6 @@ Replace `generateBatchExcel` with `hasBatchData` + `streamBatchExcel` (we also k
                     rs -> {
                         org.apache.poi.ss.usermodel.Row row = sheet.createRow(rowIdx[0]++);
 
-                        // CRITICAL FIX: Changed rs.getString("REQ_BRANCH") to "REQ_BRANCH_CODE"
                         row.createCell(0).setCellValue(rs.getString("REQ_BRANCH_CODE") != null ? rs.getString("REQ_BRANCH_CODE") : "");
                         row.createCell(1).setCellValue(rs.getString("REQ_CURRENCY") != null ? rs.getString("REQ_CURRENCY") : "");
                         row.createCell(2).setCellValue(rs.getString("REQ_CGL") != null ? rs.getString("REQ_CGL") : "");
@@ -109,8 +82,8 @@ Replace `generateBatchExcel` with `hasBatchData` + `streamBatchExcel` (we also k
         SXSSFWorkbook workbook = new SXSSFWorkbook(100);
 
         try {
-            org.apache.poi.ss.usermodel.Sheet sheet = workbook.createSheet("Batch_" + safeBatchId);
-            org.apache.poi.ss.usermodel.Row headerRow = sheet.createRow(0);
+            Sheet sheet = workbook.createSheet("Batch_" + safeBatchId);
+            Row headerRow = sheet.createRow(0);
             String[] columns = {"Branch", "Currency", "CGL", "Amount", "Dr/Cr", "Remarks", "Product Code"};
 
             for (int i = 0; i < columns.length; i++) {
@@ -132,7 +105,7 @@ Replace `generateBatchExcel` with `hasBatchData` + `streamBatchExcel` (we also k
                         return ps;
                     },
                     rs -> {
-                        org.apache.poi.ss.usermodel.Row row = sheet.createRow(rowIdx[0]++);
+                        Row row = sheet.createRow(rowIdx[0]++);
 
                         String branch = rs.getString("REQ_BRANCH_CODE");
                         String currency = rs.getString("REQ_CURRENCY");
@@ -174,7 +147,7 @@ Replace `generateBatchExcel` with `hasBatchData` + `streamBatchExcel` (we also k
         if (!hasBatchData(batchId)) {
             throw new CustomExceptions.InvalidDataException("No records found for batch.");
         }
-        try (java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream(5 * 1024 * 1024)) {
+        try (ByteArrayOutputStream out = new ByteArrayOutputStream(5 * 1024 * 1024)) {
             streamBatchExcel(batchId, out);
             return out.toByteArray();
         } catch (java.io.IOException e) {
@@ -185,9 +158,9 @@ Replace `generateBatchExcel` with `hasBatchData` + `streamBatchExcel` (we also k
 
 ---
 
-### File 2: `VoucherQueryController.java`
+## 2. File 2: `VoucherQueryController.java`
 
-Update `downloadBatchExcel` to return a `StreamingResponseBody` so the Excel streams straight to the browser without building a 50 MB `byte[]` in RAM.
+*(If your `downloadBatchExcel` method in `VoucherQueryController.java` looks slightly different, paste it here and I'll give you an exact match for it too.)*
 
 **FIND:**
 ```java
