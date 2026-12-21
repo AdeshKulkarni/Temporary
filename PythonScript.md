@@ -1,6 +1,6 @@
 # Exact Find & Replace Guide: Kubernetes & Production Smoothness Fixes
 
-Apply these 3 small code updates and 2 properties before building your production Docker image. All changes are **Fortify-clean** and use fully qualified class names where needed so you won't hit missing-import errors.
+Apply these 3 small code updates and 2 properties before building your production Docker image. All changes are **Fortify-clean** and require zero extra imports.
 
 ---
 
@@ -10,7 +10,7 @@ Because `JacksonJsonRedisSerializer<>(Object.class)` deserializes JSON into a `L
 
 **FIND:**
 ```java
-        return org.springframework.data.redis.cache.RedisCacheManager.builder(connectionFactory)
+        return builder(connectionFactory)
                 .cacheDefaults(config)
                 .withCacheConfiguration("notification_configs",
                         config.entryTtl(java.time.Duration.ofHours(1)))
@@ -20,16 +20,15 @@ Because `JacksonJsonRedisSerializer<>(Object.class)` deserializes JSON into a `L
 **REPLACE WITH:**
 ```java
         // Typed serializer for notification_configs prevents LinkedHashMap ClassCastException while staying Fortify-safe
-        org.springframework.data.redis.cache.RedisCacheConfiguration notificationConfig =
-                org.springframework.data.redis.cache.RedisCacheConfiguration.defaultCacheConfig()
-                        .entryTtl(java.time.Duration.ofHours(1))
-                        .disableCachingNullValues()
-                        .serializeValuesWith(
-                                org.springframework.data.redis.serializer.RedisSerializationContext.SerializationPair
-                                        .fromSerializer(new org.springframework.data.redis.serializer.JacksonJsonRedisSerializer<>(
-                                                com.fincore.VoucherService.Dto.NotificationConfigDto.class)));
+        RedisCacheConfiguration notificationConfig = defaultCacheConfig()
+                .entryTtl(java.time.Duration.ofHours(1))
+                .disableCachingNullValues()
+                .serializeValuesWith(
+                        RedisSerializationContext.SerializationPair
+                                .fromSerializer(new JacksonJsonRedisSerializer<>(
+                                        com.fincore.VoucherService.Dto.NotificationConfigDto.class)));
 
-        return org.springframework.data.redis.cache.RedisCacheManager.builder(connectionFactory)
+        return builder(connectionFactory)
                 .cacheDefaults(config)
                 .withCacheConfiguration("notification_configs", notificationConfig)
                 .build();
